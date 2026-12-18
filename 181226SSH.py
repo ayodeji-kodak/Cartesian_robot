@@ -23,7 +23,7 @@ CAPTURE_PATH = "captured_tank_image.png"
 
 CAMERA_INDEX = 0
 
-API_KEY = "iLcT6T8QR9JT0eh7zbz"
+API_KEY = "rf_TA32aPEqMXMyNXXN7VuDADXTF7d2"
 
 TANK_MODEL_ID = "ayodeji-oyelakin/rail-tanker-detection-1-rfdetr-medium-t1"
 HATCH_MODEL_ID = "ayodeji-oyelakin/hatch-detection-5-rfdetr-medium-t1"
