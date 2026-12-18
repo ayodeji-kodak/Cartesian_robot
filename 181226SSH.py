@@ -164,6 +164,7 @@ def process_image(image):
 
     # Store raw keypoint responses for later inspection.
     keypoint_raw_results = []
+    keypoint_coordinates = []
 
     # ==========================================================
     # STAGE 1: DETECT TANK
@@ -393,6 +394,12 @@ def process_image(image):
                             )
 
                             continue
+                        # Store original image keypoint coordinates
+                        keypoint_coordinates.append({
+                            "x": image_x,
+                            "y": image_y,
+                            "confidence": round(point_conf, 4)
+                        })
 
                         # Draw a RED X on the original image.
                         cv2.drawMarker(
@@ -462,6 +469,7 @@ def process_image(image):
         "tank_count": tank_count,
         "hatch_count": hatch_count,
         "keypoint_count": len(keypoint_raw_results),
+        "keypoint_coordinates": keypoint_coordinates,
         "processing_time": round(elapsed, 3)
     }
 
@@ -523,6 +531,7 @@ def capture():
             "tanks_detected": results["tank_count"],
             "hatches_detected": results["hatch_count"],
             "keypoint_requests": results["keypoint_count"],
+            "keypoint_coordinates": results["keypoint_coordinates"],
             "processing_time": results["processing_time"]
         })
 
@@ -774,11 +783,21 @@ def home():
                 document.getElementById("status").innerText =
                     "Image processing completed successfully.";
 
+                const keypoints = data.keypoint_coordinates || [];
+                
+                const keypointDisplay = keypoints.length > 0
+                    ? keypoints.map(point =>
+                        `(${point.x}, ${point.y})`
+                      ).join(", ")
+                    : "No keypoints detected";
+                
                 document.getElementById("results").innerHTML =
                     "Tanks detected: " + data.tanks_detected +
                     "<br>Hatches detected: " + data.hatches_detected +
                     "<br>Keypoint requests completed: " +
                     data.keypoint_requests +
+                    "<br><strong>Keypoint coordinates: </strong>" +
+                    keypointDisplay +
                     "<br>Processing time: " +
                     data.processing_time + " seconds";
 
