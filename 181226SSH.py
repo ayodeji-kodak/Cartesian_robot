@@ -1,9 +1,13 @@
 
 import cv2
 import time
+import os
+import json
+import pprint
 import threading
-from flask import Flask, Response, jsonify, render_template_string
+import signal
 
+from flask import Flask, Response, jsonify, render_template_string
 from inference_sdk import InferenceHTTPClient
 
 # ==========================================================
@@ -12,14 +16,17 @@ from inference_sdk import InferenceHTTPClient
 
 CONFIDENCE = 0.80
 
-CAMERA_INDEX = 0  # 0 = default connected camera
-
+IMAGE_PATH = "/home/ayo/Desktop/Cartesian_robot/code/test.png"
 OUTPUT_PATH = "tank_detection_result.png"
-CAPTURE_PATH = "captured_tank_image.png"
+KEYPOINT_OUTPUT_PATH = "keypoint_raw_results.json"
 
-API_KEY = "YOUR_ROBOFLOW_API_KEY"
+CAMERA_INDEX = 0
+
+API_KEY = "iLcT6T8QR9JT0eh7zbz"
 
 TANK_MODEL_ID = "ayodeji-oyelakin/rail-tanker-detection-1-rfdetr-medium-t1"
+HATCH_MODEL_ID = "ayodeji-oyelakin/hatch-detection-5-rfdetr-medium-t1"
+HOLE_MODEL_ID = "ayodeji-oyelakin/hole_detection-1awug-5-rfdetr-keypoint-preview-t1"
 
 # ==========================================================
 # CONNECT TO ROBOFLOW
@@ -31,12 +38,10 @@ client = InferenceHTTPClient(
 )
 
 # ==========================================================
-# FLASK APPLICATION
+# FLASK APPLICATION AND SHARED VARIABLES
 # ==========================================================
 
 app = Flask(__name__)
-
-# Shared camera and processing variables
 
 camera = None
 
@@ -46,28 +51,37 @@ processed_frame = None
 frame_lock = threading.Lock()
 processing_lock = threading.Lock()
 
-processing_status = "Waiting for capture..."
-detection_count = 0
-processing_time = 0.0
-
 # ==========================================================
-# CONNECT TO CAMERA
+# DETECTION FUNCTIONS
 # ==========================================================
 
-camera = cv2.VideoCapture(CAMERA_INDEX)
+def detect(image, model_id):
+    """Run a Roboflow model on an image."""
+    if image is None or image.size == 0:
+        return {"predictions": []}
 
-if not camera.isOpened():
-    raise RuntimeError("Could not connect to camera.")
+    return client.infer(image, model_id=model_id)
 
-# Set camera resolution
-camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
-print("Camera connected successfully.")
-print("Starting Flask camera server...")
+def get_box(prediction, image_shape):
+    """Convert Roboflow box centre and size to corner coordinates."""
+    height, width = image_shape[:2]
+
+    cx = prediction["x"]
+    cy = prediction["y"]
+    box_width = prediction["width"]
+    box_height = prediction["height"]
+
+    x1 = max(0, int(cx - box_width / 2))
+    y1 = max(0, int(cy - box_height / 2))
+    x2 = min(width, int(cx + box_width / 2))
+    y2 = min(height, int(cy + box_height / 2))
+
+    return x1, y1, x2, y2
+
 
 # ==========================================================
-# CAMERA CAPTURE THREAD
+# CAMERA CAPTURE
 # ==========================================================
 
 def camera_capture():
@@ -88,7 +102,7 @@ def camera_capture():
 
 
 # ==========================================================
-# LIVE CAMERA STREAM
+# LIVE CAMERA STREAM FOR LAPTOP
 # ==========================================================
 
 def generate_frames():
@@ -98,13 +112,12 @@ def generate_frames():
         with frame_lock:
 
             if latest_frame is None:
+                time.sleep(0.05)
                 continue
 
-            frame = latest_frame.copy()
+            display = latest_frame.copy()
 
         # Display live camera feed information
-
-        display = frame.copy()
 
         cv2.putText(
             display,
@@ -121,18 +134,335 @@ def generate_frames():
         if not ret:
             continue
 
-        frame_bytes = buffer.tobytes()
-
         yield (
             b"--frame\r\n"
             b"Content-Type: image/jpeg\r\n\r\n"
-            + frame_bytes
+            + buffer.tobytes()
             + b"\r\n"
         )
 
 
 # ==========================================================
-# CAMERA VIDEO ROUTE
+# STAGE 1, 2 AND 3: COMPLETE IMAGE PROCESSING PIPELINE
+# ==========================================================
+
+def process_image(image):
+
+    global processed_frame
+
+    if image is None:
+        raise ValueError("No image supplied for processing.")
+
+    output = image.copy()
+
+    start = time.perf_counter()
+
+    # Store raw keypoint responses for later inspection.
+    keypoint_raw_results = []
+
+    # ==========================================================
+    # STAGE 1: DETECT TANK
+    # ==========================================================
+
+    print("\n==============================")
+    print("TANK DETECTION")
+    print("==============================")
+
+    tank_results = detect(image, TANK_MODEL_ID)
+
+    tank_count = 0
+    hatch_count = 0
+
+    for tank in tank_results.get("predictions", []):
+
+        tank_conf = tank.get("confidence", 0)
+
+        if tank_conf < CONFIDENCE:
+            continue
+
+        tx1, ty1, tx2, ty2 = get_box(tank, image.shape)
+
+        if tx2 <= tx1 or ty2 <= ty1:
+            continue
+
+        tank_count += 1
+
+        # Crop the detected tank from the original image.
+        tank_crop = image[ty1:ty2, tx1:tx2]
+
+        # Draw tank bounding box in GREEN.
+        cv2.rectangle(
+            output,
+            (tx1, ty1),
+            (tx2, ty2),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            output,
+            f"Tank {tank_conf:.2f}",
+            (tx1, max(25, ty1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2
+        )
+
+        print(f"\nTank confidence: {tank_conf:.3f}")
+        print(f"Tank box: ({tx1}, {ty1}, {tx2}, {ty2})")
+
+        # ======================================================
+        # STAGE 2: DETECT HATCH INSIDE TANK
+        # ======================================================
+
+        print("Running hatch detection...")
+
+        hatch_results = detect(tank_crop, HATCH_MODEL_ID)
+
+        for hatch in hatch_results.get("predictions", []):
+
+            hatch_conf = hatch.get("confidence", 0)
+
+            if hatch_conf < CONFIDENCE:
+                continue
+
+            # These coordinates are relative to the tank crop.
+            hx1, hy1, hx2, hy2 = get_box(
+                hatch, tank_crop.shape
+            )
+
+            if hx2 <= hx1 or hy2 <= hy1:
+                continue
+
+            # Convert hatch coordinates to original-image coordinates.
+            global_hx1 = tx1 + hx1
+            global_hy1 = ty1 + hy1
+            global_hx2 = tx1 + hx2
+            global_hy2 = ty1 + hy2
+
+            hatch_count += 1
+
+            # Draw hatch bounding box in BLUE.
+            cv2.rectangle(
+                output,
+                (global_hx1, global_hy1),
+                (global_hx2, global_hy2),
+                (255, 0, 0),
+                2
+            )
+
+            cv2.putText(
+                output,
+                f"Hatch {hatch_conf:.2f}",
+                (global_hx1, max(25, global_hy1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 0, 0),
+                2
+            )
+
+            print(f"Hatch confidence: {hatch_conf:.3f}")
+            print(
+                f"Hatch box: "
+                f"({global_hx1}, {global_hy1}, "
+                f"{global_hx2}, {global_hy2})"
+            )
+
+            # ==================================================
+            # STAGE 3: KEYPOINT DETECTION
+            # ==================================================
+
+            print("\n" + "=" * 60)
+            print("STAGE 3: KEYPOINT DETECTION")
+            print("=" * 60)
+
+            # Keep the existing keypoint input: entire tank crop.
+            hatch_crop = tank_crop[hy1:hy2, hx1:hx2]
+
+            print(f"Keypoint input dimensions: {tank_crop.shape}")
+            print(f"Keypoint model: {HOLE_MODEL_ID}")
+            print("Sending tank crop to Roboflow...")
+
+            try:
+
+                hole_results = detect(tank_crop, HOLE_MODEL_ID)
+
+                # Print the complete raw API response.
+                print("\n========== COMPLETE RAW API RESPONSE ==========")
+
+                pprint.pprint(
+                    hole_results,
+                    sort_dicts=False,
+                    width=120
+                )
+
+                print("================================================\n")
+
+                # Preserve the complete response and associated coordinates.
+                raw_record = {
+                    "tank_number": tank_count,
+                    "hatch_number": hatch_count,
+                    "tank_box_xyxy": [tx1, ty1, tx2, ty2],
+                    "hatch_box_xyxy": [
+                        global_hx1,
+                        global_hy1,
+                        global_hx2,
+                        global_hy2
+                    ],
+                    "keypoint_model_id": HOLE_MODEL_ID,
+                    "keypoint_input_shape": list(tank_crop.shape),
+                    "raw_response": hole_results
+                }
+
+                keypoint_raw_results.append(raw_record)
+
+                # Print each top-level response field.
+                if isinstance(hole_results, dict):
+
+                    print("\n========== RESPONSE FIELDS ==========")
+
+                    for field, value in hole_results.items():
+
+                        print(f"\nFIELD: {field}")
+
+                        pprint.pprint(
+                            value,
+                            sort_dicts=False,
+                            width=120
+                        )
+
+                    print("\n======================================")
+
+                # ==================================================
+                # DRAW RED X AT EACH RETURNED KEYPOINT
+                # ==================================================
+
+                predictions = hole_results.get("predictions", [])
+
+                if not predictions:
+                    print("No keypoint-model predictions returned.")
+
+                for prediction in predictions:
+
+                    # Optional: skip low-confidence detections.
+                    #detection_conf = prediction.get("confidence", 0)
+
+                    #if detection_conf < CONFIDENCE:
+                    #    print(
+                    #        "Skipping keypoint detection with confidence "
+                    #        f"{detection_conf:.3f}"
+                    #    )
+                    #    continue
+
+                    keypoints = prediction.get("keypoints", [])
+
+                    if not keypoints:
+                        print("Prediction contains no keypoints.")
+                        continue
+
+                    for point in keypoints:
+
+                        px = point.get("x")
+                        py = point.get("y")
+
+                        if px is None or py is None:
+                            print("Keypoint is missing x or y coordinates.")
+                            continue
+
+                        point_conf = point.get("confidence", 1.0)
+
+                        # Keypoint coordinates are relative to tank_crop.
+                        image_x = tx1 + int(round(px))
+                        image_y = ty1 + int(round(py))
+
+                        # Check that the point lies within the original image.
+                        if not (
+                            0 <= image_x < image.shape[1]
+                            and 0 <= image_y < image.shape[0]
+                        ):
+
+                            print(
+                                f"Keypoint outside image bounds: "
+                                f"({image_x}, {image_y})"
+                            )
+
+                            continue
+
+                        # Draw a RED X on the original image.
+                        cv2.drawMarker(
+                            output,
+                            (image_x, image_y),
+                            (0, 0, 255),
+                            markerType=cv2.MARKER_TILTED_CROSS,
+                            markerSize=24,
+                            thickness=3
+                        )
+
+                        print(
+                            f"KEYPOINT: ({image_x}, {image_y}), "
+                            f"confidence={point_conf:.3f}"
+                        )
+
+                        cv2.putText(
+                            output,
+                            "Centre",
+                            (image_x + 12, image_y - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6,
+                            (0, 0, 255),
+                            2
+                        )
+
+            except Exception as error:
+
+                print("\nKEYPOINT INFERENCE FAILED")
+                print("Error type:", type(error).__name__)
+                print("Error message:", str(error))
+                print("======================================")
+
+    # ==========================================================
+    # SAVE RAW KEYPOINT RESPONSES
+    # ==========================================================
+
+    with open(KEYPOINT_OUTPUT_PATH, "w", encoding="utf-8") as file:
+
+        json.dump(keypoint_raw_results, file, indent=2)
+
+    print(f"Raw keypoint data saved to: {KEYPOINT_OUTPUT_PATH}")
+
+    # ==========================================================
+    # FINISH
+    # ==========================================================
+
+    elapsed = time.perf_counter() - start
+
+    print("\n==============================")
+    print(f"Tanks detected: {tank_count}")
+    print(f"Hatches detected: {hatch_count}")
+    print(f"Keypoint requests completed: {len(keypoint_raw_results)}")
+    print(f"Processing time: {elapsed:.3f} seconds")
+    print("==============================")
+
+    if not cv2.imwrite(OUTPUT_PATH, output):
+        raise RuntimeError("Could not save output image.")
+
+    print(f"Saved result to: {OUTPUT_PATH}")
+
+    # Store processed image for laptop display.
+    with frame_lock:
+        processed_frame = output.copy()
+
+    return {
+        "tank_count": tank_count,
+        "hatch_count": hatch_count,
+        "keypoint_count": len(keypoint_raw_results),
+        "processing_time": round(elapsed, 3)
+    }
+
+
+# ==========================================================
+# FLASK ROUTE: LIVE CAMERA FEED
 # ==========================================================
 
 @app.route("/video_feed")
@@ -145,18 +475,11 @@ def video_feed():
 
 
 # ==========================================================
-# CAPTURE IMAGE AND RUN INFERENCE
+# FLASK ROUTE: CAPTURE IMAGE AND PROCESS
 # ==========================================================
 
 @app.route("/capture", methods=["POST"])
-def capture_image():
-
-    global processed_frame
-    global processing_status
-    global detection_count
-    global processing_time
-
-    # Prevent multiple simultaneous inference requests
+def capture():
 
     if not processing_lock.acquire(blocking=False):
 
@@ -167,152 +490,46 @@ def capture_image():
 
     try:
 
-        # Get latest camera frame
-
         with frame_lock:
 
             if latest_frame is None:
 
-                processing_lock.release()
-
                 return jsonify({
-                    "error": "No camera frame available."
+                    "error": "Could not capture camera image."
                 }), 503
 
             image = latest_frame.copy()
 
         print("\nCapturing image...")
 
-        # Save captured image
+        # Save captured image.
+        if not cv2.imwrite(CAPTURE_PATH, image):
 
-        cv2.imwrite(CAPTURE_PATH, image)
+            raise RuntimeError("Could not save captured image.")
 
         print("Image captured successfully.")
 
-        output = image.copy()
-
-        # ==============================================
-        # TANK DETECTION
-        # ==============================================
-
-        print("\nRunning tank detection...")
-
-        start = time.perf_counter()
-
-        results = client.infer(
-            image,
-            model_id=TANK_MODEL_ID
-        )
-
-        detections = 0
-
-        for tank in results.get("predictions", []):
-
-            confidence = tank.get("confidence", 0)
-
-            if confidence < CONFIDENCE:
-                continue
-
-            cx = tank["x"]
-            cy = tank["y"]
-            width = tank["width"]
-            height = tank["height"]
-
-            # Bounding box coordinates
-
-            x1 = max(0, int(cx - width / 2))
-            y1 = max(0, int(cy - height / 2))
-
-            x2 = min(
-                image.shape[1],
-                int(cx + width / 2)
-            )
-
-            y2 = min(
-                image.shape[0],
-                int(cy + height / 2)
-            )
-
-            if x2 <= x1 or y2 <= y1:
-                continue
-
-            detections += 1
-
-            # Draw bounding box
-
-            cv2.rectangle(
-                output,
-                (x1, y1),
-                (x2, y2),
-                (0, 255, 0),
-                2
-            )
-
-            # Display confidence
-
-            cv2.putText(
-                output,
-                f"Tank {confidence:.2f}",
-                (x1, max(25, y1 - 10)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 255, 0),
-                2
-            )
-
-            print(
-                f"Tank confidence: {confidence:.3f}"
-            )
-
-            print(
-                f"Bounding box: {(x1, y1, x2, y2)}"
-            )
-
-        # ==============================================
-        # RESULTS
-        # ==============================================
-
-        elapsed = time.perf_counter() - start
-
-        print("\n==============================")
-        print(f"Tanks detected: {detections}")
-        print(f"Processing time: {elapsed:.3f} seconds")
-        print("==============================")
-
-        # Save result
-
-        cv2.imwrite(OUTPUT_PATH, output)
-
-        print(f"Result saved to: {OUTPUT_PATH}")
-
-        # Store processed image for laptop display
-
-        with frame_lock:
-            processed_frame = output.copy()
-
-        detection_count = detections
-        processing_time = elapsed
-
-        processing_status = "Processing completed successfully."
-
-        print("\nPress SPACE in the browser to capture again.")
+        # Run the complete original detection pipeline.
+        results = process_image(image)
 
         return jsonify({
             "status": "success",
-            "detections": detections,
-            "processing_time": round(elapsed, 3),
-            "message": processing_status
+            "message": "Image processing completed.",
+            "tanks_detected": results["tank_count"],
+            "hatches_detected": results["hatch_count"],
+            "keypoint_requests": results["keypoint_count"],
+            "processing_time": results["processing_time"]
         })
 
-    except Exception as e:
+    except Exception as error:
 
-        processing_status = f"Processing error: {str(e)}"
-
-        print(processing_status)
+        print("\nIMAGE PROCESSING FAILED")
+        print("Error type:", type(error).__name__)
+        print("Error message:", str(error))
 
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": str(error)
         }), 500
 
     finally:
@@ -321,11 +538,11 @@ def capture_image():
 
 
 # ==========================================================
-# PROCESSED IMAGE ROUTE
+# FLASK ROUTE: DISPLAY PROCESSED IMAGE
 # ==========================================================
 
-@app.route("/processed_feed")
-def processed_feed():
+@app.route("/processed_image")
+def processed_image():
 
     with frame_lock:
 
@@ -352,16 +569,22 @@ def processed_feed():
 
 
 # ==========================================================
-# SYSTEM STATUS
+# FLASK ROUTE: QUIT APPLICATION
 # ==========================================================
 
-@app.route("/status")
-def status():
+@app.route("/shutdown", methods=["POST"])
+def shutdown():
+
+    print("\nShutting down Cartesian Robot Vision System...")
+
+    threading.Timer(
+        0.5,
+        lambda: os.kill(os.getpid(), signal.SIGINT)
+    ).start()
 
     return jsonify({
-        "status": processing_status,
-        "detections": detection_count,
-        "processing_time": round(processing_time, 3)
+        "status": "shutdown",
+        "message": "Application shutting down."
     })
 
 
@@ -380,7 +603,7 @@ def home():
 
 <head>
 
-    <title>Tank Wagon Detection System</title>
+    <title>Tank and Hatch Detection</title>
 
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
@@ -391,12 +614,11 @@ def home():
             color: white;
             font-family: Arial, sans-serif;
             text-align: center;
-            margin: 0;
-            padding: 25px;
+            padding: 20px;
         }
 
         h1 {
-            color: #00cc88;
+            color: white;
         }
 
         .container {
@@ -404,7 +626,6 @@ def home():
             justify-content: center;
             flex-wrap: wrap;
             gap: 20px;
-            margin-top: 25px;
         }
 
         .panel {
@@ -422,18 +643,23 @@ def home():
         }
 
         button {
-            padding: 15px 35px;
+            padding: 15px 30px;
             background: #00a86b;
             color: white;
             border: none;
             border-radius: 8px;
-            font-size: 18px;
+            font-size: 17px;
             cursor: pointer;
-            margin: 20px 8px;
+            margin: 15px 5px;
         }
 
         button:hover {
             background: #008f5b;
+        }
+
+        button:disabled {
+            background: #555;
+            cursor: not-allowed;
         }
 
         #status {
@@ -441,8 +667,9 @@ def home():
             font-size: 17px;
         }
 
-        .instructions {
-            color: #bbbbbb;
+        #results {
+            color: white;
+            line-height: 1.8;
         }
 
     </style>
@@ -451,11 +678,9 @@ def home():
 
 <body>
 
-    <h1>Cartesian Robot Vision System</h1>
+    <h1>Tank and Hatch Detection System</h1>
 
-    <p class="instructions">
-        Raspberry Pi Camera | Roboflow Tank Detection
-    </p>
+    <p>Cartesian Robot Vision System</p>
 
     <div class="container">
 
@@ -469,30 +694,38 @@ def home():
 
         <div class="panel">
 
-            <h2>Tank Detection Result</h2>
+            <h2>Processed Image</h2>
 
-            <img id="processed"
-                 src=""
-                 alt="Processed image will appear here">
+            <img
+                id="processed"
+                src=""
+                alt="Processed image will appear here"
+            >
 
         </div>
 
     </div>
 
     <button id="captureButton" onclick="captureImage()">
+
         CAPTURE IMAGE
+
     </button>
 
-    <p id="status">System ready.</p>
+    <button onclick="quitApplication()">
+
+        QUIT
+
+    </button>
+
+    <p id="status">System ready. Waiting for capture.</p>
 
     <p id="results"></p>
 
-    <p class="instructions">
-        Press SPACEBAR to capture an image.
-    </p>
-
-    <p class="instructions">
-        Press Q to quit the interface.
+    <p>
+        Press SPACEBAR to capture and process an image.
+        <br>
+        Press Q to quit the application.
     </p>
 
     <script>
@@ -512,6 +745,8 @@ def home():
             document.getElementById("status").innerText =
                 "Capturing image and running detection...";
 
+            document.getElementById("results").innerText = "";
+
             try {
 
                 const response = await fetch("/capture", {
@@ -521,22 +756,25 @@ def home():
                 const data = await response.json();
 
                 if (!response.ok) {
-                    throw new Error(data.message || data.error || "Capture failed");
-                }
 
-                if (data.status === "processing") {
-                    throw new Error(data.message);
+                    throw new Error(
+                        data.message || data.error || "Processing failed."
+                    );
+
                 }
 
                 document.getElementById("processed").src =
-                    "/processed_feed?t=" + Date.now();
+                    "/processed_image?t=" + Date.now();
 
                 document.getElementById("status").innerText =
-                    "Processing completed successfully.";
+                    "Image processing completed successfully.";
 
-                document.getElementById("results").innerText =
-                    "Tanks detected: " + data.detections +
-                    " | Processing time: " +
+                document.getElementById("results").innerHTML =
+                    "Tanks detected: " + data.tanks_detected +
+                    "<br>Hatches detected: " + data.hatches_detected +
+                    "<br>Keypoint requests completed: " +
+                    data.keypoint_requests +
+                    "<br>Processing time: " +
                     data.processing_time + " seconds";
 
             }
@@ -558,6 +796,29 @@ def home():
 
         }
 
+
+        async function quitApplication() {
+
+            document.getElementById("status").innerText =
+                "Shutting down application...";
+
+            try {
+
+                await fetch("/shutdown", {
+                    method: "POST"
+                });
+
+            }
+
+            catch (error) {
+
+                console.log("Server disconnected.");
+
+            }
+
+        }
+
+
         document.addEventListener("keydown", function(event) {
 
             if (event.code === "Space") {
@@ -570,7 +831,7 @@ def home():
 
             if (event.key.toLowerCase() === "q") {
 
-                window.location.href = "about:blank";
+                quitApplication();
 
             }
 
@@ -586,12 +847,28 @@ def home():
 
 
 # ==========================================================
-# START CAMERA AND FLASK SERVER
+# CONNECT TO CAMERA
+# ==========================================================
+
+camera = cv2.VideoCapture(CAMERA_INDEX)
+
+if not camera.isOpened():
+
+    raise RuntimeError(
+        "Could not connect to camera."
+    )
+
+# Set camera resolution
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+print("Camera connected successfully.")
+
+# ==========================================================
+# START CAMERA THREAD AND FLASK SERVER
 # ==========================================================
 
 try:
-
-    # Start camera capture in background
 
     camera_thread = threading.Thread(
         target=camera_capture,
@@ -600,15 +877,18 @@ try:
 
     camera_thread.start()
 
-    print("Camera capture thread started.")
-
     print("\n==============================")
-    print("CARTESIAN ROBOT VISION SYSTEM")
+    print("TANK AND HATCH DETECTION SYSTEM")
     print("==============================")
 
-    print("Starting Flask server...")
+    print("Camera capture thread started.")
 
-    print("Open your laptop browser and navigate to:")
+    print("\nPress SPACEBAR in your laptop browser to capture and process an image.")
+    print("Press Q in your laptop browser to quit.")
+
+    print("\nStarting Flask server...")
+
+    print("Open your laptop browser at:")
 
     print("http://RASPBERRY_PI_IP:5000")
 
@@ -622,8 +902,7 @@ try:
 
 finally:
 
-    # Release camera and close resources
-
+    # Release camera
     camera.release()
 
     print("Camera disconnected.")
