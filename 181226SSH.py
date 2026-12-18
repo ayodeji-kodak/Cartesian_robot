@@ -6,6 +6,7 @@ import json
 import pprint
 import threading
 import signal
+import math
 
 from flask import Flask, Response, jsonify, render_template_string
 from inference_sdk import InferenceHTTPClient, InferenceConfiguration
@@ -378,57 +379,102 @@ def process_image(image):
 
                         point_conf = point.get("confidence", 1.0)
 
-                        # Convert keypoint coordinates from tank_crop to original camera image coordinates.
-                        image_x = tx1 + int(round(px))
-                        image_y = ty1 + int(round(py))
+                        # ==================================================
+                        # STAGE 4: KEYPOINT VALIDATION AND CORRECTION
+                        # ==================================================
+
+                        # Convert Roboflow keypoint coordinates to original
+                        # camera image coordinates.
+                        raw_image_x = tx1 + int(round(px))
+                        raw_image_y = ty1 + int(round(py))
+
+                        # Calculate mathematical centre of filling hatch bounding box.
+                        hatch_center_x = (global_hx1 + global_hx2) / 2
+                        hatch_center_y = (global_hy1 + global_hy2) / 2
+
+                        # Calculate hatch dimensions.
+                        hatch_width = global_hx2 - global_hx1
+                        hatch_height = global_hy2 - global_hy1
+
+                        # Calculate Euclidean distance between Roboflow keypoint
+                        # and mathematical hatch centre.
+                        deviation = math.sqrt(
+                            (raw_image_x - hatch_center_x) ** 2 +
+                            (raw_image_y - hatch_center_y) ** 2
+                        )
+
+                        # Normalise deviation against the hatch half-diagonal.
+                        # 0% = exact centre; 100% = approximately a corner.
+                        half_diagonal = math.sqrt(
+                            (hatch_width / 2) ** 2 +
+                            (hatch_height / 2) ** 2
+                        )
+
+                        percentage_error = (
+                            (deviation / half_diagonal) * 100
+                            if half_diagonal > 0 else 0
+                        )
 
                         # ==================================================
-                        # VALIDATE KEYPOINT AGAINST FILLING HATCH BOUNDING BOX
+                        # FINAL CAVEAT: HIGH-CONFIDENCE HATCH CORRECTION
                         # ==================================================
-                        
-                        # Check whether keypoint lies inside the detected hatch.
-                        inside_hatch = (
-                            global_hx1 <= image_x < global_hx2
-                            and global_hy1 <= image_y < global_hy2
-                        )
-                        
-                        if not inside_hatch:
-                        
-                            print(
-                                f"KEYPOINT REJECTED: ({image_x}, {image_y}) "
-                                f"is outside filling hatch bounding box "
-                                f"({global_hx1}, {global_hy1}, "
-                                f"{global_hx2}, {global_hy2})"
+
+                        if hatch_conf > 0.90:
+
+                            # Override Roboflow keypoint with mathematical centre.
+                            image_x = int(round(hatch_center_x))
+                            image_y = int(round(hatch_center_y))
+
+                            correction_status = "MATHEMATICAL CENTRE OVERRIDE"
+
+                        else:
+
+                            # Retain original Roboflow keypoint if it is inside hatch.
+                            inside_hatch = (
+                                global_hx1 <= raw_image_x < global_hx2
+                                and global_hy1 <= raw_image_y < global_hy2
                             )
-                        
-                            continue
-                        
-                        # Additional safety check against original camera image.
-                        if not (
-                            0 <= image_x < image.shape[1]
-                            and 0 <= image_y < image.shape[0]
-                        ):
-                        
-                            print(
-                                f"KEYPOINT REJECTED: ({image_x}, {image_y}) "
-                                "is outside original image boundaries."
-                            )
-                        
-                            continue
-                        
+
+                            if not inside_hatch:
+
+                                print(
+                                    f"KEYPOINT REJECTED: ({raw_image_x}, {raw_image_y}) "
+                                    f"is outside filling hatch bounding box."
+                                )
+
+                                continue
+
+                            image_x = raw_image_x
+                            image_y = raw_image_y
+
+                            correction_status = "ORIGINAL ROBOFLOW KEYPOINT"
+
+                        # ==================================================
+                        # DISPLAY FINAL RESULTS
+                        # ==================================================
+
+                        print("\n========== FINAL KEYPOINT RESULTS ==========")
+
+                        print(f"Hatch confidence: {hatch_conf:.3f}")
                         print(
-                            f"VALID KEYPOINT: ({image_x}, {image_y}), "
-                            f"confidence={point_conf:.3f}"
+                            f"Mathematical hatch centre: "
+                            f"({hatch_center_x:.1f}, {hatch_center_y:.1f})"
                         )
-                        
-                        # Store original image keypoint coordinates
-                        keypoint_coordinates.append({
-                            "x": image_x,
-                            "y": image_y,
-                            "confidence": round(point_conf, 4)
-                        })
 
-                        # Draw a RED X on the original image.
+                        print(
+                            f"Original Roboflow keypoint: "
+                            f"({raw_image_x}, {raw_image_y})"
+                        )
+
+                        print(f"Keypoint deviation: {deviation:.2f} pixels")
+                        print(f"Percentage deviation: {percentage_error:.2f}%")
+                        print(f"Correction status: {correction_status}")
+
+                        print(f"FINAL GANTRY VISION TARGET: ({image_x}, {image_y})")
+
+                        print("============================================")
+
+                        # Draw final selected keypoint.
                         cv2.drawMarker(
                             output,
                             (image_x, image_y),
@@ -438,20 +484,29 @@ def process_image(image):
                             thickness=3
                         )
 
-                        print(
-                            f"KEYPOINT: ({image_x}, {image_y}), "
-                            f"confidence={point_conf:.3f}"
-                        )
-
                         cv2.putText(
                             output,
-                            "Centre",
+                            "Final Centre",
                             (image_x + 12, image_y - 10),
                             cv2.FONT_HERSHEY_SIMPLEX,
                             0.6,
                             (0, 0, 255),
                             2
                         )
+
+                        # Save final keypoint information.
+                        keypoint_coordinates.append({
+                            "x": image_x,
+                            "y": image_y,
+                            "original_x": raw_image_x,
+                            "original_y": raw_image_y,
+                            "hatch_center_x": round(hatch_center_x, 2),
+                            "hatch_center_y": round(hatch_center_y, 2),
+                            "deviation_pixels": round(deviation, 2),
+                            "percentage_error": round(percentage_error, 2),
+                            "hatch_confidence": round(hatch_conf, 4),
+                            "correction_status": correction_status
+                        })
 
             except Exception as error:
 
