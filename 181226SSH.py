@@ -8,7 +8,7 @@ import threading
 import signal
 
 from flask import Flask, Response, jsonify, render_template_string
-from inference_sdk import InferenceHTTPClient
+from inference_sdk import InferenceHTTPClient, InferenceConfiguration
 
 # ==========================================================
 # SETTINGS
@@ -35,6 +35,10 @@ HOLE_MODEL_ID = "ayodeji-oyelakin/hole_detection-1awug-5-rfdetr-keypoint-preview
 client = InferenceHTTPClient(
     api_url="https://serverless.roboflow.com",
     api_key=API_KEY
+).configure(
+    InferenceConfiguration(
+        api_key_transport="header"
+    )
 )
 
 # ==========================================================
