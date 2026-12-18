@@ -19,6 +19,7 @@ CONFIDENCE = 0.80
 IMAGE_PATH = "/home/ayo/Desktop/Cartesian_robot/code/test.png"
 OUTPUT_PATH = "tank_detection_result.png"
 KEYPOINT_OUTPUT_PATH = "keypoint_raw_results.json"
+CAPTURE_PATH = "captured_tank_image.png"
 
 CAMERA_INDEX = 0
 
