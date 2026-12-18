@@ -378,22 +378,49 @@ def process_image(image):
 
                         point_conf = point.get("confidence", 1.0)
 
-                        # Keypoint coordinates are relative to tank_crop.
+                        # Convert keypoint coordinates from tank_crop to original camera image coordinates.
                         image_x = tx1 + int(round(px))
                         image_y = ty1 + int(round(py))
 
-                        # Check that the point lies within the original image.
+                        # ==================================================
+                        # VALIDATE KEYPOINT AGAINST FILLING HATCH BOUNDING BOX
+                        # ==================================================
+                        
+                        # Check whether keypoint lies inside the detected hatch.
+                        inside_hatch = (
+                            global_hx1 <= image_x < global_hx2
+                            and global_hy1 <= image_y < global_hy2
+                        )
+                        
+                        if not inside_hatch:
+                        
+                            print(
+                                f"KEYPOINT REJECTED: ({image_x}, {image_y}) "
+                                f"is outside filling hatch bounding box "
+                                f"({global_hx1}, {global_hy1}, "
+                                f"{global_hx2}, {global_hy2})"
+                            )
+                        
+                            continue
+                        
+                        # Additional safety check against original camera image.
                         if not (
                             0 <= image_x < image.shape[1]
                             and 0 <= image_y < image.shape[0]
                         ):
-
+                        
                             print(
-                                f"Keypoint outside image bounds: "
-                                f"({image_x}, {image_y})"
+                                f"KEYPOINT REJECTED: ({image_x}, {image_y}) "
+                                "is outside original image boundaries."
                             )
-
+                        
                             continue
+                        
+                        print(
+                            f"VALID KEYPOINT: ({image_x}, {image_y}), "
+                            f"confidence={point_conf:.3f}"
+                        )
+                        
                         # Store original image keypoint coordinates
                         keypoint_coordinates.append({
                             "x": image_x,
